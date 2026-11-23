@@ -1114,6 +1114,9 @@ subroutine call_crtm(obstype,obstime,data_s,nchanl,nreal,ich, &
 
   implicit none
 
+! DEBUG-2003: flag set when the CRTM input profile/geometry is invalid
+  integer(i_kind) :: dbg_bad_input
+
 ! Declare passed variables
   real(r_kind)                          ,intent(in   ) :: obstime
   integer(i_kind)                       ,intent(in   ) :: nchanl,nreal
@@ -2261,7 +2264,11 @@ subroutine call_crtm(obstype,obstime,data_s,nchanl,nreal,ich, &
   ! -------------------------------------------------------------------
 
   error_status = 0
-  if ( trim(obstype) /= 'modis_aod' .and. trim(obstype) /= 'viirs_aod' ) then
+! DEBUG-2003: screen CRTM input; report and skip ob if invalid (avoids SIGSEGV in ODPS)
+  call dbg_check_crtm_input(obstype,obstime,data_s,dbg_bad_input)
+  if (dbg_bad_input /= 0) then
+     error_status = 1
+  else if ( trim(obstype) /= 'modis_aod' .and. trim(obstype) /= 'viirs_aod' ) then
      error_status = crtm_k_matrix(atmosphere,surface,rtsolution_k,&
         geometryinfo,channelinfo(sensorindex:sensorindex),atmosphere_k,&
         surface_k,rtsolution,options=options)
@@ -2290,7 +2297,7 @@ subroutine call_crtm(obstype,obstime,data_s,nchanl,nreal,ich, &
   end if
 
 ! Calculate clear-sky Tb for AMSU-A over sea when allsky condition is on
-  if (n_clouds_fwd_wk>0 .and. present(tsim_clr) .and. (.not. mixed_use)) then
+  if (n_clouds_fwd_wk>0 .and. present(tsim_clr) .and. (.not. mixed_use) .and. dbg_bad_input == 0) then
      ! Zero out data array in cloud structure: water content, effective
      ! radius and variance
 
@@ -2543,6 +2550,80 @@ subroutine call_crtm(obstype,obstime,data_s,nchanl,nreal,ich, &
 !     intresult = intresult * dtsig
 !   end function crtm_interface_interp
   end subroutine call_crtm
+
+  subroutine dbg_check_crtm_input(obstype,obstime,data_s,ibad)
+! DEBUG-2003: check the CRTM atmosphere/surface/geometry built for one ob.
+! Returns ibad>0 (and prints a diagnostic) if anything is NaN/Inf or out of a
+! physically plausible range. Bit flags: 1=pressure 2=temperature 4=absorber
+! 8=geometry 16=surface
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+  use mpimod, only: mype
+  implicit none
+  character(10)  ,intent(in   ) :: obstype
+  real(r_kind)   ,intent(in   ) :: obstime
+  real(r_kind)   ,intent(in   ) :: data_s(:)
+  integer(i_kind),intent(  out) :: ibad
+
+  integer(i_kind),save :: nreport = 0
+  integer(i_kind) :: k, j, nl, na, kbad
+  real(r_kind) :: zen
+
+  ibad = 0
+  kbad = 0
+  nl = atmosphere(1)%n_layers
+  na = atmosphere(1)%n_absorbers
+
+  do k = 1, nl
+     if (.not. ieee_is_finite(atmosphere(1)%level_pressure(k)) .or. &
+         .not. ieee_is_finite(atmosphere(1)%pressure(k))       .or. &
+         atmosphere(1)%level_pressure(k) <= atmosphere(1)%level_pressure(k-1) .or. &
+         atmosphere(1)%pressure(k) <= 0.0_r_kind .or. &
+         atmosphere(1)%level_pressure(k) > 1200.0_r_kind) then
+        ibad = ior(ibad,1); if (kbad == 0) kbad = k
+     end if
+     if (.not. ieee_is_finite(atmosphere(1)%temperature(k)) .or. &
+         atmosphere(1)%temperature(k) < 100.0_r_kind .or. &
+         atmosphere(1)%temperature(k) > 400.0_r_kind) then
+        ibad = ior(ibad,2); if (kbad == 0) kbad = k
+     end if
+     do j = 1, na
+        if (.not. ieee_is_finite(atmosphere(1)%absorber(k,j)) .or. &
+            atmosphere(1)%absorber(k,j) < 0.0_r_kind .or. &
+            atmosphere(1)%absorber(k,j) > 1.0e4_r_kind) then
+           ibad = ior(ibad,4); if (kbad == 0) kbad = k
+        end if
+     end do
+  end do
+
+  zen = geometryinfo(1)%sensor_zenith_angle
+  if (.not. ieee_is_finite(zen) .or. zen < 0.0_r_kind .or. zen >= 89.0_r_kind .or. &
+      .not. ieee_is_finite(geometryinfo(1)%source_zenith_angle)) ibad = ior(ibad,8)
+
+  if (.not. ieee_is_finite(surface(1)%land_temperature)  .or. &
+      .not. ieee_is_finite(surface(1)%water_temperature) .or. &
+      .not. ieee_is_finite(surface(1)%ice_temperature)   .or. &
+      .not. ieee_is_finite(surface(1)%snow_temperature)) ibad = ior(ibad,16)
+
+  if (ibad /= 0) then
+     nreport = nreport + 1
+     if (nreport <= 50) then
+        write(6,'(a,i5,a,a,a,i3,a,f9.3,a,f9.3,a,f8.3,a,f9.3,a,i4)') &
+           ' DEBUG-2003 BAD CRTM INPUT: mype=',mype,' obstype=',trim(obstype), &
+           ' flags=',ibad,' lat=',data_s(ilate),' lon=',data_s(ilone), &
+           ' obstime=',obstime,' zen=',zen,' first_bad_layer=',kbad
+        if (kbad > 0) then
+           write(6,'(a,i5,a,i4,a,3es12.4,a,es12.4,a,6es12.4)') &
+              ' DEBUG-2003   mype=',mype,' k=',kbad,' plev(k-1),plev(k),p(k)=', &
+              atmosphere(1)%level_pressure(kbad-1),atmosphere(1)%level_pressure(kbad), &
+              atmosphere(1)%pressure(kbad),' T=',atmosphere(1)%temperature(kbad), &
+              ' absorbers=',atmosphere(1)%absorber(kbad,1:min(na,6))
+        end if
+        write(6,'(a,i5,a,4es12.4)') ' DEBUG-2003   mype=',mype, &
+           ' Tsfc land/water/ice/snow=',surface(1)%land_temperature, &
+           surface(1)%water_temperature,surface(1)%ice_temperature,surface(1)%snow_temperature
+     end if
+  end if
+  end subroutine dbg_check_crtm_input
 
   subroutine calc_gfdl_reff(rho_air,tsen,qxmr,cloud_name,reff)
 
